@@ -24,13 +24,33 @@
   With AUX3 channel > 0, the throttle and brake are logarithmic (Adjusted by AUX3 and blended with the curve) and output
   through the joystick throttle and brake and the buttons 1,2,3 are sent for F1 2024. Experimented with XInput, but it was
   not as responsive as the joystick due to most games treating it as an Xbox controller and not a wheel.
+
+  Update: 2026-12 - Added Xbox controller mode and steadier signal handling.
+  Select an "XInput AVR Boards" board in the Tools menu to build the Xbox controller version. Any other
+  board builds the original wheel version. Noise handling lives in RcSignal.h.
 */
+
+// Uncomment to run the Xbox code on a normal board. It prints to the Serial Monitor
+// instead of acting as a controller, which is handy for checking the mapping.
+// #define FORCE_XBOX_MODE
+
+// The XInput boards package defines USB_XINPUT
+#if defined(USB_XINPUT) || defined(FORCE_XBOX_MODE)
+#define XBOX_MODE 1
+#else
+#define XBOX_MODE 0
+#endif
 
 // Include libraries
 #include <PinChangeInterrupt.h>
 #include <ServoInput.h>
+#if XBOX_MODE
+#include <XInput.h>
+#else
 #include <Joystick.h>
 #include <Keyboard.h>
+#endif
+#include "RcSignal.h"
 
 #define ON LOW
 #define OFF HIGH
@@ -50,12 +70,14 @@ void write(int message, bool newLine = false);
 void write(float message, bool newLine = false);
 void write(unsigned long message, bool newLine = false);
 
+#if !XBOX_MODE
 Joystick_ Joystick(JOYSTICK_DEFAULT_REPORT_ID, JOYSTICK_TYPE_MULTI_AXIS,
                    4, 0,                // Button Count, Hat Switch Count
                    false, false, false, // X, Y, Z
                    false, false, false, // Rx, Ry, Rz
                    false, true,         // Rudder, Throttle
                    true, true, true);   // Accelerator, Brake, Steering
+#endif
 
 /* Signal pins for ServoInput MUST be interrupt-capable pins!
  *     Uno, Nano, Mini (328P): 2, 3
@@ -66,30 +88,71 @@ Joystick_ Joystick(JOYSTICK_DEFAULT_REPORT_ID, JOYSTICK_TYPE_MULTI_AXIS,
  * You can use any pin that is not interrupt-capable, it just has a speed impact on that channels ability to see changes.
  */
 
-// Constants for Keyboard commands (Uses asci int)
-const int KEY_X = 0x58;     // X
-const int KEY_SPACE = 0x20; // Space
-
 // Pulse range for the RC receiver
 const int PULSE_MIN = 1000;
 const int PULSE_MAX = 2000;
+const int PULSE_CENTER = 1500; // Used if the startup calibration is rejected
 
-// Ignore anything +/- this value
-const int S_DEADZONE = 25;
-const int T_DEADZONE = 25;
-const int Z_DEADZONE = 50;
+// Startup calibration: leave the wheel and trigger alone until the 3 ready flashes.
+const int CALIBRATION_PULSES = 25;       // Pulses averaged per channel
+const int CALIBRATION_MAX_OFFSET = 80;   // Ignore a center further than this from PULSE_CENTER (us)
+const int CALIBRATION_MAX_MOVEMENT = 30; // Ignore the result if the control moved more than this (us)
 
-// Aux 3 is used as a variable range adjustment for the throttle/brake tuning
+// Smoothing. Lower FILTER_MIN_ALPHA = steadier but slower on tiny movements.
+// Movements of FILTER_FAST_DELTA microseconds or more are never smoothed.
+const float FILTER_MIN_ALPHA = 0.25f;
+const float FILTER_FAST_DELTA = 20.0f;
+
+// Center deadzones (of 1000). The control must pass EXIT to start moving and
+// drop below ENTER to count as centered again, so noise can't flicker across one edge.
+const int S_DEADZONE_ENTER = 25;
+const int S_DEADZONE_EXIT = 35;
+const int T_DEADZONE_ENTER = 25;
+const int T_DEADZONE_EXIT = 35;
+
+// Aux buttons (of 1000): turn on above ON, off below OFF
+const int BUTTON_OFF_LEVEL = 150;
+const int BUTTON_ON_LEVEL = 300;
+// The DumboRC X6PM reads high when a button is released. Flip this if your buttons work backwards.
+const bool BUTTON_ACTIVE_HIGH = false;
+
+// Aux3 knob (of 1000): below OFF the pedals are linear, above ON the pedal curve is active
+const int KNOB_OFF_LEVEL = 15;
+const int KNOB_ON_LEVEL = 40;
+const int KNOB_STEP = 10; // Ignore knob changes smaller than this
+
+// Output ranges
 const int STEERING_MIN = -1000;
 const int STEERING_MAX = 1000;
-const int THROTTLE_MIN = -1000;
-const int THROTTLE_MAX = 1000;
-const int ACCELERATOR_MIN = 0;
-const int ACCELERATOR_MAX = 1000;
-const int BRAKE_MIN = 0;
-const int BRAKE_MAX = 1000;
+const int PEDAL_MIN = 0;
+const int PEDAL_MAX = 1000;
 const int AUX_MIN = 0;
 const int AUX_MAX = 1000;
+
+const unsigned long TAP_LENGTH = 100; // How long a tap is held (ms)
+
+#if XBOX_MODE
+// Most games ignore the first 10-25% of stick travel. Steering starts at this point (of 1000).
+// Raise it if the car ignores small corrections, lower it if it twitches off center.
+const int XBOX_STEERING_SKIP = 150;
+
+// The Aux3 knob sets how quickly the steering responds. At 0 it uses steeringExponent with
+// no boost. These are the values at full knob, and it blends between the two.
+const float XBOX_QUICK_EXPONENT = 0.9f; // Lower = more steering from a small turn of the wheel
+const float XBOX_QUICK_BOOST = 0.6f;    // Extra push while the wheel is moving
+
+// Xbox buttons for Aux0, Aux1, Aux2 (defaults suit GTA 6: look behind, enter/exit car, map)
+// Choices: BUTTON_A, _B, _X, _Y, _LB, _RB, _BACK, _START, _L3, _R3, DPAD_UP, _DOWN, _LEFT, _RIGHT
+const uint8_t XBOX_BUTTONS[] = {BUTTON_R3, BUTTON_Y, BUTTON_BACK};
+
+// The X6PM buttons latch on and off. false: held for as long as the button is on.
+// true: one short tap every time the button changes, on or off.
+const bool BUTTON_TAPS[] = {false, true, true};
+#else
+// Keys for Aux0, Aux1, Aux2 when the Aux3 knob is at 0: look back, emergency brake, nitro
+const uint8_t KEYBOARD_KEYS[] = {KEY_DOWN_ARROW, ' ', KEY_LEFT_SHIFT};
+const bool BUTTON_TAPS[] = {false, false, false}; // Not used in the wheel build
+#endif
 
 // Signal pins for the RC receiver
 const int THROTTLE_SIGNAL_PIN = 0; // MUST be interrupt-capable!
@@ -121,19 +184,54 @@ ServoInputPin<AUX1_SIGNAL_PIN> aux1(PULSE_MIN, PULSE_MAX);         // AUX1 Setup
 ServoInputPin<AUX2_SIGNAL_PIN> aux2(PULSE_MIN, PULSE_MAX);         // AUX2 Setup (Channel 5) Button 3
 ServoInputPin<AUX3_SIGNAL_PIN> aux3(PULSE_MIN, PULSE_MAX);         // AUX3 Setup (Channel 6) X Axis
 
-// Variables to hold the current input values per-cycle
-int steeringInput = 0;
-int lastSteeringInput = 0;
-int throttleInput = 0;
-int lastThrottleInput = 0;
-int auxInput[] = {0, 0, 0, 0}; // B1, B2, B3
-bool buttonState[] = {false, false, false};
+// Noise filters for each channel
+PulseFilter throttleFilter(FILTER_MIN_ALPHA, FILTER_FAST_DELTA);
+PulseFilter steeringFilter(FILTER_MIN_ALPHA, FILTER_FAST_DELTA);
+bool steeringUpdated = false; // The latest update included a new steering pulse
+PulseFilter auxFilter[] = {
+    PulseFilter(FILTER_MIN_ALPHA, FILTER_FAST_DELTA),
+    PulseFilter(FILTER_MIN_ALPHA, FILTER_FAST_DELTA),
+    PulseFilter(FILTER_MIN_ALPHA, FILTER_FAST_DELTA),
+    PulseFilter(FILTER_MIN_ALPHA, FILTER_FAST_DELTA)};
 
-// Final Values to be sent to the Joystick
-int lastSteeringOutput = 0;
-int lastAcceleratorOutput = 0;
-int lastBrakeOutput = 0;
-int lastAux3Output = 0;
+CenterDeadzone steeringDeadzone(S_DEADZONE_ENTER, S_DEADZONE_EXIT);
+#if XBOX_MODE
+TurnBoost turnBoost(0.15f);
+#endif
+CenterDeadzone throttleDeadzone(T_DEADZONE_ENTER, T_DEADZONE_EXIT);
+
+const int BUTTON_COUNT = 3;
+Hysteresis buttonLevel[] = {
+    Hysteresis(BUTTON_OFF_LEVEL, BUTTON_ON_LEVEL),
+    Hysteresis(BUTTON_OFF_LEVEL, BUTTON_ON_LEVEL),
+    Hysteresis(BUTTON_OFF_LEVEL, BUTTON_ON_LEVEL)};
+Hysteresis knobLevel(KNOB_OFF_LEVEL, KNOB_ON_LEVEL);
+
+// Centers measured at startup
+float steeringCenter = PULSE_CENTER;
+float throttleCenter = PULSE_CENTER;
+
+// Current input values
+int steeringInput = 0;
+int throttleInput = 0;
+int auxInput[] = {0, 0, 0, 0}; // B1, B2, B3, Aux3
+bool buttonState[] = {false, false, false};
+bool buttonsReady = false; // False until the starting button positions are known
+bool tapActive[] = {false, false, false};
+unsigned long tapStart[] = {0, 0, 0};
+
+// Aux3 knob state
+bool curveMode = false; // Knob is above 0. Wheel build: pedal curve and joystick buttons. Xbox build: quicker steering
+float knobValue = 0;
+
+// Last values sent. NOT_SENT forces the first update.
+const int NOT_SENT = -32768;
+int lastSteeringOutput = NOT_SENT;
+int lastAcceleratorOutput = NOT_SENT;
+int lastBrakeOutput = NOT_SENT;
+
+// State change tracking for optimization
+bool stateChanged = false;
 
 // Adjustment factors
 float steeringExponent = 1.64; // F1-24 exponent, adjust based on desired sensitivity
@@ -143,6 +241,38 @@ float curveAdjustment = 1.0f;  // Example curve adjustment (0.5 to 1.5) 1.0 is n
 float mapFloat(float x, float in_min, float in_max, float out_min, float out_max)
 {
   return (x - in_min) * (out_max - out_min) / (in_max - in_min) + out_min;
+}
+
+// Find the resting position of a channel so trim and receiver offset don't push it
+// out of the deadzone. Falls back to PULSE_CENTER if the control is being used.
+float calibrateCenter(ServoInputSignal &channel)
+{
+  const int SETTLE_PULSES = 5;
+  PulseFilter filter(FILTER_MIN_ALPHA, FILTER_FAST_DELTA);
+  float sum = 0;
+  float low = PULSE_MAX;
+  float high = PULSE_MIN;
+  unsigned long start = millis();
+
+  for (int count = 0; count < SETTLE_PULSES + CALIBRATION_PULSES;)
+  {
+    if (millis() - start > 2000)
+      return PULSE_CENTER; // Lost the signal
+    if (!channel.available())
+      continue;
+
+    float pulse = filter.update(channel.getPulse());
+    if (++count <= SETTLE_PULSES)
+      continue;
+    sum += pulse;
+    low = min(low, pulse);
+    high = max(high, pulse);
+  }
+
+  float center = sum / CALIBRATION_PULSES;
+  if (high - low > CALIBRATION_MAX_MOVEMENT || fabs(center - PULSE_CENTER) > CALIBRATION_MAX_OFFSET)
+    return PULSE_CENTER;
+  return center;
 }
 
 void setup()
@@ -171,16 +301,10 @@ void setup()
     pinMode(DIP3_PIN, INPUT_PULLUP);
   }
 
-  // Configure Joystick
-  Joystick.setSteeringRange(STEERING_MIN, STEERING_MAX);
-  Joystick.setThrottleRange(ACCELERATOR_MAX, ACCELERATOR_MIN);
-  Joystick.setAcceleratorRange(ACCELERATOR_MAX, ACCELERATOR_MIN);
-  Joystick.setBrakeRange(BRAKE_MAX, BRAKE_MIN);
+  // Configure the controller
+  beginOutputs();
 
-  // Initialize the Joystick with autosend set to false
-  Joystick.begin(false);
-
-  Serial.print("Waiting for receiver signals.");
+  Serial.print(F("Waiting for receiver signals."));
 
   bool ledState = false;
 
@@ -190,7 +314,7 @@ void setup()
     digitalWrite(RXLED, ledState ? ON : OFF); // Toggle the LED
     digitalWrite(TXLED, ledState ? OFF : ON); // Toggle the LED
     ledState = !ledState;                     // Update the LED state for the next iteration
-    Serial.print(".");
+    Serial.print(F("."));
     delay(250);
   }
 
@@ -198,6 +322,10 @@ void setup()
   digitalWrite(RXLED, OFF);
   digitalWrite(TXLED, OFF);
   delay(500);
+
+  // Measure the resting positions
+  steeringCenter = calibrateCenter(steering);
+  throttleCenter = calibrateCenter(throttle);
 
   // Flash the LED 3 times to indicate that the receiver is ready
   for (int i = 0; i < 3; i++)
@@ -210,23 +338,76 @@ void setup()
     delay(500);
   }
 
-  Serial.print("Ready to play!");
+  Serial.print(F("Ready to play!"));
 }
 
 void loop()
 {
+  clearLEDs();
+  finishTaps();
+
+  // Only do work when the receiver has delivered something new
+  if (!readChannels())
+  {
+    return;
+  }
+
+  stateChanged = false;
+
   if (dipSwitchEnabled)
   {
     readDipSwitches();
   }
+  processKnob(); // First, because it selects the pedal curve and button mode
   processSteering();
   processThrottle();
-  processAuxChannels();
+  processButtons();
 
-  // Send the current state of the Joystick
-  Joystick.sendState();
-  clearLEDs();
+  // Only send the controller state if something changed
+  if (stateChanged)
+  {
+    sendOutputs();
+  }
+
   write("\n");
+}
+
+// Feed a new pulse, if there is one, to the channel's filter
+bool readChannel(ServoInputSignal &channel, PulseFilter &filter)
+{
+  if (!channel.available())
+  {
+    return false;
+  }
+  filter.update(channel.getPulse());
+  return true;
+}
+
+// Returns true if any channel has new data and every channel has reported at least once
+bool readChannels()
+{
+  bool updated = false;
+  updated |= readChannel(throttle, throttleFilter);
+  steeringUpdated = readChannel(steering, steeringFilter);
+  updated |= steeringUpdated;
+  updated |= readChannel(aux0, auxFilter[0]);
+  updated |= readChannel(aux1, auxFilter[1]);
+  updated |= readChannel(aux2, auxFilter[2]);
+  updated |= readChannel(aux3, auxFilter[3]);
+
+  if (!updated || !throttleFilter.ready() || !steeringFilter.ready())
+  {
+    return false;
+  }
+  for (int i = 0; i < 4; i++)
+  {
+    if (!auxFilter[i].ready())
+    {
+      return false;
+    }
+    auxInput[i] = (int)(mapFloat(auxFilter[i].value(), PULSE_MIN, PULSE_MAX, AUX_MIN, AUX_MAX) + 0.5f);
+  }
+  return true;
 }
 
 void readDipSwitches()
@@ -251,164 +432,279 @@ void readDipSwitches()
   brakeCurve = dip3;
 }
 
+void processKnob()
+{
+  write("Aux3: ");
+  write(auxInput[3]);
+
+  // Follow the knob in small steps so noise doesn't wobble the curves
+  if (abs(auxInput[3] - knobValue) >= KNOB_STEP)
+  {
+    knobValue = auxInput[3];
+  }
+
+  bool newCurveMode = knobLevel.update(auxInput[3]);
+  if (newCurveMode == curveMode)
+  {
+    return;
+  }
+
+#if XBOX_MODE
+  curveMode = newCurveMode;
+#else
+  // The wheel build sends buttons and throttle somewhere else in each mode.
+  // Let go in the old mode before pressing in the new one so nothing sticks.
+  for (int i = 0; i < BUTTON_COUNT; i++)
+  {
+    if (buttonState[i])
+      outputButton(i, false);
+  }
+  curveMode = newCurveMode;
+  for (int i = 0; i < BUTTON_COUNT; i++)
+  {
+    if (buttonState[i])
+      outputButton(i, true);
+  }
+  lastAcceleratorOutput = NOT_SENT;
+  stateChanged = true;
+#endif
+}
+
 void processSteering()
 {
-  // Get the steering position -1000-1000 Left to Right
-  steeringInput = steering.map(-1000, 1000) * -1; // Flip the values to reverse the servo
-  write("S_In: ");
+  // Steering position -1000 to 1000, left to right. Flipped to reverse the servo.
+  float position = -pulseToAxis(steeringFilter.value(), PULSE_MIN, steeringCenter, PULSE_MAX);
+  steeringInput = (int)position;
+  write(", S_In: ");
   write(steeringInput);
 
-  // If nothing changed, no need to do anything
-  if (lastSteeringInput == steeringInput)
+  float value = steeringDeadzone.update(position);
+  if (value != 0)
   {
-    return;
-  }
-
-  lastSteeringInput = steeringInput;
-
-  if (abs(steeringInput) > T_DEADZONE)
     toggleRXLED();
-
-  // See if the steering is outside the deadzone.
-  if (abs(steeringInput) > S_DEADZONE)
-  {
-    adjustSteering(steeringInput);
   }
-  else
-  {
-    adjustSteering(0);
-  }
-}
-
-float applySteeringExponent(int rawSteeringValue, float exponent)
-{
-  // Normalize the input to range -1 to 1
-  float normalizedInput = rawSteeringValue / 1000.0;
-
-  // Apply the exponential function
-  float adjustedValue = (normalizedInput < 0 ? -1 : 1) * pow(abs(normalizedInput), exponent);
-
-  // Denormalize back to the original range
-  float denormalizedOutput = adjustedValue * 1000;
-
-  return denormalizedOutput;
-}
-
-void adjustSteering(int value)
-{
-  // If nothing changed, no need to do anything
-  if (lastSteeringOutput == value)
-  {
-    return;
-  }
-
-  lastSteeringOutput = value;
-
-  // Apply the steering exponential if enabled
+  float exponent = steeringExponent;
+#if XBOX_MODE
+  float quickness = curveMode ? clampFloat(knobValue / AUX_MAX, 0.0f, 1.0f) : 0.0f;
+  exponent += (XBOX_QUICK_EXPONENT - steeringExponent) * quickness;
+#endif
   if (steeringExponential)
   {
-    setSteering(applySteeringExponent(value, steeringExponent));
+    value = applySteeringExponent(value, exponent);
   }
-  else
-  {
-    setSteering(value);
-  }
-}
+#if XBOX_MODE
+  value = turnBoost.update(value, XBOX_QUICK_BOOST * quickness, steeringUpdated);
+  value = skipGameDeadzone(value, XBOX_STEERING_SKIP);
+#endif
 
-void setSteering(int value)
-{
-  // Log the output to the Serial Monitor to import into Excel as a graph over time.
-  // We will need the following columns: Time, Steering, Exponent, Output
-  if (serialLoggingEnabled)
+  int output = (int)value;
+  if (output == lastSteeringOutput)
   {
-    Serial.print("S, ");
-    Serial.print(millis());
-    Serial.print(", ");
-    Serial.print(value);
-    Serial.print(", ");
-    Serial.println(steeringInput);
+    return;
   }
-
+  lastSteeringOutput = output;
+  logOutput('S', output, steeringInput);
+  outputSteering(output);
   toggleTXLED();
-  Joystick.setSteering(value);
+  stateChanged = true;
 }
 
 void processThrottle()
 {
-  // Get the throttle position -1000-0 Brake 0-1000 Accelerator.
-  throttleInput = throttle.map(THROTTLE_MIN, THROTTLE_MAX);
+  // Throttle position -1000-0 Brake 0-1000 Accelerator.
+  float position = pulseToAxis(throttleFilter.value(), PULSE_MIN, throttleCenter, PULSE_MAX);
+  throttleInput = (int)position;
   write(", T_In: ");
   write(throttleInput);
 
-  // If nothing changed, no need to do anything
-  if (lastThrottleInput == throttleInput)
-  {
-    return;
-  }
-
-  lastThrottleInput = throttleInput;
-
-  if (abs(throttleInput) > T_DEADZONE)
+  float value = throttleDeadzone.update(position);
+  if (value != 0)
   {
     toggleRXLED();
+  }
 
-    // See if the throttle is outside the deadzone.
-    if (throttleInput > T_DEADZONE)
+  int accelerator = pedalOutput(value > 0 ? value : 0, acceleratorCurve);
+  int brake = pedalOutput(value < 0 ? -value : 0, brakeCurve);
+
+  if (accelerator != lastAcceleratorOutput)
+  {
+    lastAcceleratorOutput = accelerator;
+    logOutput('A', accelerator, throttleInput);
+    outputAccelerator(accelerator);
+    toggleTXLED();
+    stateChanged = true;
+  }
+  if (brake != lastBrakeOutput)
+  {
+    lastBrakeOutput = brake;
+    logOutput('B', brake, throttleInput);
+    outputBrake(brake);
+    toggleTXLED();
+    stateChanged = true;
+  }
+}
+
+// Apply the pedal curve (0-1000) if it is enabled and the Aux3 knob is above 0.
+// The Xbox build uses the knob for steering instead, so its pedals are always linear.
+int pedalOutput(float value, bool curveEnabled)
+{
+  if (!XBOX_MODE && curveEnabled && curveMode)
+  {
+    // Map the knob from its range of 0-1000 to -.1 to 1.5 for the blend factor
+    float blend = mapFloat(knobValue, AUX_MIN, AUX_MAX, -0.1f, 1.5f);
+    value = adjustedLogitCurve(value, curveAdjustment, blend);
+  }
+  return (int)(value + 0.5f); // Round to the nearest integer
+}
+
+void processButtons()
+{
+  for (int i = 0; i < BUTTON_COUNT; i++)
+  {
+    write(", Aux");
+    write(i);
+    write(": ");
+    write(auxInput[i]);
+
+    bool pressed = buttonLevel[i].update(auxInput[i]) == BUTTON_ACTIVE_HIGH;
+    if (pressed == buttonState[i])
     {
-      adjustAccelerator(abs(throttleInput));
-      adjustBrake(0);
+      continue;
     }
-    else if (throttleInput < (T_DEADZONE * -1))
+    buttonState[i] = pressed;
+
+    if (BUTTON_TAPS[i])
     {
-      adjustAccelerator(0);
-      adjustBrake(abs(throttleInput));
+      // A button that was already on at startup is not a press
+      if (buttonsReady)
+      {
+        startTap(i);
+      }
+      continue;
     }
-    else
+
+    if (pressed && printCurve)
     {
-      adjustAccelerator(0);
-      adjustBrake(0);
+      printAdjustedLogitCurve();
     }
+    logOutput(pressed ? 'P' : 'R', i, auxInput[i]);
+    outputButton(i, pressed);
+    toggleTXLED();
+    stateChanged = true;
+  }
+  buttonsReady = true;
+}
+
+void startTap(int button)
+{
+  tapActive[button] = true;
+  tapStart[button] = millis();
+  logOutput('P', button, auxInput[button]);
+  outputButton(button, true);
+  toggleTXLED();
+  stateChanged = true;
+}
+
+// Let go of finished taps. Runs every loop so a lost signal can't leave one held.
+void finishTaps()
+{
+  for (int i = 0; i < BUTTON_COUNT; i++)
+  {
+    if (tapActive[i] && millis() - tapStart[i] >= TAP_LENGTH)
+    {
+      tapActive[i] = false;
+      logOutput('R', i, auxInput[i]);
+      outputButton(i, false);
+      sendOutputs();
+    }
+  }
+}
+
+// Log an output to the Serial Monitor to import into Excel as a graph over time.
+// Columns: Type (S steering, A accelerator, B brake, P press, R release), Time, Output, Input, Aux3
+void logOutput(char type, int output, int input)
+{
+  if (!serialLoggingEnabled)
+    return;
+  Serial.print(type);
+  Serial.print(F(", "));
+  Serial.print(millis());
+  Serial.print(F(", "));
+  Serial.print(output);
+  Serial.print(F(", "));
+  Serial.print(input);
+  Serial.print(F(", "));
+  Serial.println(auxInput[3]);
+}
+
+// ----- Controller output -----
+// Everything above is shared. These functions are the only difference between the two builds.
+
+#if XBOX_MODE
+
+void beginOutputs()
+{
+  XInput.setAutoSend(false);
+  XInput.setJoystickRange(STEERING_MIN, STEERING_MAX);
+  XInput.setTriggerRange(PEDAL_MIN, PEDAL_MAX);
+  XInput.begin();
+}
+
+void outputSteering(int value) { XInput.setJoystickX(JOY_LEFT, value); }
+void outputAccelerator(int value) { XInput.setTrigger(TRIGGER_RIGHT, value); }
+void outputBrake(int value) { XInput.setTrigger(TRIGGER_LEFT, value); }
+void outputButton(int button, bool pressed) { XInput.setButton(XBOX_BUTTONS[button], pressed); }
+void sendOutputs() { XInput.send(); }
+
+#else
+
+void beginOutputs()
+{
+  Joystick.setSteeringRange(STEERING_MIN, STEERING_MAX);
+  Joystick.setThrottleRange(PEDAL_MAX, PEDAL_MIN);
+  Joystick.setAcceleratorRange(PEDAL_MAX, PEDAL_MIN);
+  Joystick.setBrakeRange(PEDAL_MAX, PEDAL_MIN);
+
+  // Initialize the Joystick with autosend set to false
+  Joystick.begin(false);
+}
+
+void outputSteering(int value) { Joystick.setSteering(value); }
+
+// F1 reads the throttle axis, NFS reads the accelerator axis
+void outputAccelerator(int value)
+{
+  Joystick.setThrottle(curveMode ? value : 0);
+  Joystick.setAccelerator(curveMode ? 0 : value);
+}
+
+void outputBrake(int value) { Joystick.setBrake(value); }
+
+void outputButton(int button, bool pressed)
+{
+  if (curveMode)
+  {
+    Joystick.setButton(button, pressed);
+  }
+  else if (pressed)
+  {
+    Keyboard.press(KEYBOARD_KEYS[button]);
   }
   else
   {
-    adjustAccelerator(0);
-    adjustBrake(0);
+    Keyboard.release(KEYBOARD_KEYS[button]);
   }
 }
 
-// Logit function
-float logit(float x)
-{
-  // Ensure x is within (0, 1) to avoid division by zero or negative values under log
-  x = max(0.0001f, min(0.9999f, x));
-  return log(x / (1 - x));
-}
+void sendOutputs() { Joystick.sendState(); }
 
-// Adjusted Logit-curve function
-float adjustedLogitCurve(float input, float adjustment, float blendFactor)
-{
-  // Normalize input from 0-1000 to 0 to 1 for logit compatibility
-  float normalizedInput = (input / 1000.0f);
-  // Ensure the input is within the bounds for the logit function
-  normalizedInput = max(0.0001f, min(0.9999f, normalizedInput));
-  // Apply logit function directly on normalized input
-  float logitOutput = logit(normalizedInput);
-  // Adjust the curve based on the adjustment parameter
-  float adjustedLogitOutput = logitOutput * adjustment;
-  // Map the adjusted logit output back to a suitable range, e.g., 0-1000
-  float adjustedOutput = (adjustedLogitOutput + 6) / 12.0f * 1000.0f; // Example mapping
-  // Blend the adjusted output with the original input
-  float blendedOutput = (blendFactor * adjustedOutput) + ((1.0f - blendFactor) * input);
-  // Ensure the result is within the range [0, 1000]
-  blendedOutput = max(0.0f, min(1000.0f, blendedOutput));
-  return blendedOutput;
-}
+#endif
 
 void printAdjustedLogitCurve()
 {
   // Print the adjustedLogitCurve curve for the range 0-1000
   // With the blends from -.5 to 1.5
-  Serial.println("-0.5, -0.25, -0.1, i, 0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5");
+  Serial.println(F("-0.5, -0.25, -0.1, i, 0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5"));
   for (int i = 0; i <= 1000; i++)
   {
     float adjustedOutput_n50 = adjustedLogitCurve(i, curveAdjustment, -.5);
@@ -447,297 +743,6 @@ void printAdjustedLogitCurve()
   }
 }
 
-void adjustAccelerator(int value)
-{
-  // If nothing changed, no need to do anything
-  if (lastAcceleratorOutput == value)
-  {
-    return;
-  }
-
-  lastAcceleratorOutput = value;
-
-  // Apply the throttle logarithm if enabled
-  if (acceleratorCurve && auxInput[3] > AUX_MIN)
-  {
-    // map auxInput[3] from its range of 0-1000 to -.1 to 1.5 for the blend factor
-    float aux3Adjustment = mapFloat(auxInput[3], 0.0f, 1000.0f, -0.1f, 1.5f);
-
-    // Apply the adjusted Logit-curve to the accelerator input
-    float adjustedInput = adjustedLogitCurve(value, curveAdjustment, aux3Adjustment);
-
-    // Map the adjusted input back to 0-1000 range (or any other desired range)
-    int outputValue = (int)(adjustedInput + 0.5f); // Round to the nearest integer
-
-    setAccelerator(outputValue, aux3Adjustment);
-  }
-  else
-  {
-    setAccelerator(value, 0);
-  }
-}
-
-void setAccelerator(int value, float adjustment)
-{
-  if (value > ACCELERATOR_MAX)
-  {
-    value = ACCELERATOR_MAX;
-  }
-  else if (value < ACCELERATOR_MIN)
-  {
-    value = ACCELERATOR_MIN;
-  }
-
-  // Log the output to the Serial Monitor to import into Excel as a graph over time.
-  // We will need the following columns: Time, Throttle, Aux3
-  if (serialLoggingEnabled)
-  {
-    Serial.print("A, ");
-    Serial.print(millis());
-    Serial.print(", ");
-    Serial.print(value);
-    Serial.print(", ");
-    Serial.print(throttleInput);
-    Serial.print(", ");
-    Serial.print(adjustment);
-    Serial.print(", ");
-    Serial.println(auxInput[3]);
-  }
-
-  toggleTXLED();
-
-  if (auxInput[3] > AUX_MIN)
-  {
-    Joystick.setThrottle(value);
-    Joystick.setAccelerator(0);
-  }
-  else
-  {
-    Joystick.setThrottle(0);
-    Joystick.setAccelerator(value);
-  }
-}
-
-void adjustBrake(int value)
-{
-
-  // If nothing changed, no need to do anything
-  if (lastBrakeOutput == value)
-  {
-    return;
-  }
-
-  lastBrakeOutput = value;
-
-  // Apply the throttle logarithm if enabled
-  if (brakeCurve && auxInput[3] > AUX_MIN)
-  {
-    // map auxInput[3] from its range of 0-1000 to -.1 to 1.5 for the blend factor
-    float aux3Adjustment = mapFloat(auxInput[3], 0.0f, 1000.0f, -0.1f, 1.5f);
-
-    // Apply the adjusted Logit-curve to the accelerator input
-    float adjustedInput = adjustedLogitCurve(value, curveAdjustment, aux3Adjustment);
-
-    // Map the adjusted input back to 0-1000 range (or any other desired range)
-    int outputValue = (int)(adjustedInput + 0.5f); // Round to the nearest integer
-
-    setBrake(outputValue, aux3Adjustment);
-  }
-  else
-  {
-    setBrake(value, 0);
-  }
-}
-
-void setBrake(int value, float adjustment)
-{
-  if (value > BRAKE_MAX)
-  {
-    value = BRAKE_MAX;
-  }
-  else if (value < BRAKE_MIN)
-  {
-    value = BRAKE_MIN;
-  }
-
-  // Log the output to the Serial Monitor to import into Excel as a graph over time.
-  // We will need the following columns: Time, Throttle, Aux3
-  if (serialLoggingEnabled)
-  {
-    Serial.print("B, ");
-    Serial.print(millis());
-    Serial.print(", ");
-    Serial.print(value);
-    Serial.print(", ");
-    Serial.print(abs(throttleInput));
-    Serial.print(", ");
-    Serial.print(adjustment);
-    Serial.print(", ");
-    Serial.println(auxInput[3]);
-  }
-
-  toggleTXLED();
-
-  Joystick.setBrake(value);
-}
-
-void processAuxChannels()
-{
-  // Get Aux Values
-  auxInput[0] = aux0.map(AUX_MIN, AUX_MAX);
-  auxInput[1] = aux1.map(AUX_MIN, AUX_MAX);
-  auxInput[2] = aux2.map(AUX_MIN, AUX_MAX);
-  auxInput[3] = aux3.map(AUX_MIN, AUX_MAX);
-
-  // Aux values 0-2 are buttons
-  for (int i = 0; i < 4; i++)
-  {
-    write(", Aux");
-    write(i);
-    write(": ");
-    write(auxInput[i]);
-
-    if (auxInput[i] > AUX_MIN)
-    {
-      releaseButton(i);
-    }
-    else
-    {
-      pressButton(i);
-    }
-  }
-
-  write(", Aux3: ");
-  write(auxInput[3]);
-
-  // Aux value 3 is used for the throttle and brake sensitivity and XAxis
-  setAux3(auxInput[3]);
-}
-
-void setAux3(int value)
-{
-  // If nothing changed, no need to do anything
-  if (abs(lastAux3Output - value) < Z_DEADZONE)
-  {
-    return;
-  }
-
-  lastAux3Output = value;
-
-  // Log the output to the Serial Monitor to import into Excel as a graph over time.
-  // We will need the following columns: Time, Throttle, Aux3
-  if (serialLoggingEnabled)
-  {
-    Serial.print("XRotation, ");
-    Serial.print(millis());
-    Serial.print(", ");
-    Serial.print(value);
-    Serial.print(", ");
-    Serial.println(auxInput[3]);
-  }
-
-  toggleTXLED();
-
-  // Not setting the XAxis to the value of Aux3, as it is used for the throttle and brake sensitivity
-}
-
-void pressButton(int button)
-{
-  if (buttonState[button])
-  {
-    return;
-  }
-
-  buttonState[button] = true;
-
-  toggleTXLED();
-
-  if (printCurve)
-  {
-    printAdjustedLogitCurve();
-  }
-
-  if (serialLoggingEnabled)
-  {
-    Serial.print("B");
-    Serial.print(button);
-    Serial.print(": ");
-    Serial.print(millis());
-    Serial.print(", Press(");
-    Serial.print(auxInput[button]);
-    Serial.println(")");
-  }
-
-  if (auxInput[3] > AUX_MIN)
-  {
-    Joystick.pressButton(button);
-  }
-  else
-  {
-    // Switch statement to handle the different buttons
-    switch (button)
-    {
-    case 0: // Send keyboard command X (Look Back)
-      Keyboard.press(KEY_DOWN_ARROW);
-      break;
-    case 1: // Send keyboard command Space (Emergency Brake)
-      Keyboard.press(KEY_SPACE);
-      break;
-    case 2: // Send keyboard command SPACE (Nitro)
-      Keyboard.press(KEY_LEFT_SHIFT);
-      break;
-    case 3:
-      break;
-    }
-  }
-}
-
-void releaseButton(int button)
-{
-  if (!buttonState[button])
-  {
-    return;
-  }
-
-  buttonState[button] = false;
-
-  toggleTXLED();
-
-  if (serialLoggingEnabled)
-  {
-    Serial.print("B");
-    Serial.print(button);
-    Serial.print(": ");
-    Serial.print(millis());
-    Serial.print(", Release(");
-    Serial.print(auxInput[button]);
-    Serial.println(")");
-  }
-
-  if (auxInput[3] > AUX_MIN)
-  {
-    Joystick.releaseButton(button);
-  }
-  else
-  {
-    // Switch statement to handle the different buttons
-    switch (button)
-    {
-    case 0: // Send keyboard command X (Look Back)
-      Keyboard.release(KEY_DOWN_ARROW);
-      break;
-    case 1: // Send keyboard command Space (Emergency Brake)
-      Keyboard.release(KEY_SPACE);
-      break;
-    case 2: // Send keyboard command SPACE (Nitro)
-      Keyboard.release(KEY_LEFT_SHIFT);
-      break;
-    case 3:
-      break;
-    }
-  }
-}
-
 bool rxLedState = false;
 bool txLedState = false;
 unsigned long lastToggleRX = 0;
@@ -766,7 +771,7 @@ void toggleTXLED()
   }
 }
 
-// if the tigggleInterval has passed, and no new signal has been received, turn off the LED
+// if the toggleInterval has passed, and no new signal has been received, turn off the LED
 void clearLEDs()
 {
   unsigned long currentMillis = millis();
@@ -779,7 +784,7 @@ void clearLEDs()
   if (txLedState && currentMillis - lastToggleTX >= toggleInterval)
   {
     txLedState = false;
-    digitalWrite(TXLED, ON);
+    digitalWrite(TXLED, OFF);
     lastToggleTX = currentMillis;
   }
 }
