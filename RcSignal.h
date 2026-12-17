@@ -112,6 +112,142 @@ private:
   Hysteresis moving;
 };
 
+/* Decides whether the transmitter is really there. Goes to sleep when steering or throttle
+ * pulses stop, and only wakes after both have been steady for a while, so stray pulses
+ * from interference can't move anything.
+ */
+class SignalWatch
+{
+public:
+  // sleepAfter: ms without a pulse before sleeping. wakeAfter: ms of steady pulses before waking.
+  SignalWatch(uint32_t sleepAfter, uint32_t wakeAfter) : sleepAfter(sleepAfter), wakeAfter(wakeAfter) {}
+
+  void pulse(int channel, uint32_t now) // 0 or 1
+  {
+    Track &track = tracks[channel];
+    if (!track.seen || now - track.last > MAX_GAP)
+      track.steadySince = now;
+    track.seen = true;
+    track.last = now;
+  }
+
+  // Call often. Returns true while awake.
+  bool update(uint32_t now)
+  {
+    bool lost = false;
+    bool steady = true;
+    for (int i = 0; i < 2; i++)
+    {
+      const Track &track = tracks[i];
+      lost = lost || !track.seen || now - track.last > sleepAfter;
+      steady = steady && track.seen && now - track.last <= MAX_GAP && now - track.steadySince >= wakeAfter;
+    }
+    if (lost)
+      awake = false;
+    else if (steady)
+      awake = true;
+    return awake;
+  }
+
+private:
+  static const uint32_t MAX_GAP = 100; // Pulses normally arrive about every 20ms
+
+  struct Track
+  {
+    bool seen = false;
+    uint32_t last = 0;
+    uint32_t steadySince = 0;
+  };
+
+  uint32_t sleepAfter;
+  uint32_t wakeAfter;
+  Track tracks[2];
+  bool awake = false;
+};
+
+/* Spots a receiver that keeps sending after the transmitter is switched off. The DumboRC
+ * X6PM's receiver moves steering and throttle to one exact position and repeats the last
+ * button states. Live controls rest a few microseconds away from it because of trim.
+ */
+class FailsafeWatch
+{
+public:
+  // position, tolerance: where the receiver parks both controls (us)
+  // sleepAfter: ms parked there before it counts as switched off
+  FailsafeWatch(uint16_t position, uint16_t tolerance, uint32_t sleepAfter)
+      : position(position), tolerance(tolerance), sleepAfter(sleepAfter) {}
+
+  void pulse(int channel, uint16_t width) // 0 or 1
+  {
+    Track &track = tracks[channel];
+    track.count++;
+    track.low = width < track.low ? width : track.low;
+
+    // Two pulses in a row well away means a control was moved, so wake at once
+    bool away = width > position + MOVED || width + MOVED < position;
+    if (away && track.away)
+      active(lastNow);
+    track.away = away;
+  }
+
+  // Someone is using the transmitter, for example a button changed
+  void active(uint32_t now)
+  {
+    since = now;
+    parked = false;
+    leaving = false;
+  }
+
+  // Call often. Returns true while the transmitter looks switched off.
+  bool update(uint32_t now)
+  {
+    lastNow = now;
+    if (now - windowStart < WINDOW)
+      return parked;
+    windowStart = now;
+
+    // Timing noise only ever makes pulses longer, so the shortest one is the true position
+    bool match = true;
+    for (int i = 0; i < 2; i++)
+    {
+      match = match && tracks[i].count >= 5 && tracks[i].low + tolerance >= position && tracks[i].low <= position + tolerance;
+      tracks[i].count = 0;
+      tracks[i].low = 65535;
+    }
+    if (match)
+    {
+      leaving = false;
+      parked = parked || now - since >= sleepAfter;
+    }
+    else if (parked && !leaving)
+      leaving = true; // Wait one more window, so the old button states have cleared before waking
+    else
+      active(now);
+    return parked;
+  }
+
+private:
+  static const uint32_t WINDOW = 500; // ms
+  static const uint16_t MOVED = 40;   // us
+
+  struct Track
+  {
+    uint16_t count = 0;
+    uint16_t low = 65535;
+    bool away = false;
+  };
+
+  uint16_t position;
+  uint16_t tolerance;
+  uint32_t sleepAfter;
+  Track tracks[2];
+  uint32_t windowStart = 0;
+  uint32_t since = 0;
+  uint32_t lastNow = 0;
+  bool parked = false;
+  bool leaving = false;
+};
+
 /* Pushes the stick further while the wheel is turning, then settles back to the real
  * position within about a fifth of a second. This works against games that ease the
  * steering in slowly for thumbstick players.

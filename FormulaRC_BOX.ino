@@ -56,19 +56,22 @@
 #define OFF HIGH
 
 // Main configuration settings.
-bool inputLoggingEnabled = false;  // Enable debug logging
-bool serialLoggingEnabled = false; // Enable serial logging
-bool printCurve = false;           // Print the adjustedLogitCurve for the throttle and brake on button press
-bool dipSwitchEnabled = false;     // Enable dip switch settings
+// Logging slows every update down. While these are false it is left out of the build completely.
+const bool inputLoggingEnabled = false;  // Log every input on every update
+const bool serialLoggingEnabled = false; // Log each output change, to graph in Excel
+const bool printCurve = false;           // Print the adjustedLogitCurve for the throttle and brake on button press
+const bool dipSwitchEnabled = false;     // Enable dip switch settings
 bool steeringExponential = true;   // Enable steering exponential, dip switch 1
 bool acceleratorCurve = true;      // Enable accelerator curve, dip switch 2
 bool brakeCurve = true;            // Enable brake curve, dip switch 3
 
-// Function prototypes
-void write(String message, bool newLine = false);
-void write(int message, bool newLine = false);
-void write(float message, bool newLine = false);
-void write(unsigned long message, bool newLine = false);
+// A macro, so the message isn't even built when logging is off
+#define logInput(message)      \
+  do                           \
+  {                            \
+    if (inputLoggingEnabled)   \
+      Serial.print(message);   \
+  } while (0)
 
 #if !XBOX_MODE
 Joystick_ Joystick(JOYSTICK_DEFAULT_REPORT_ID, JOYSTICK_TYPE_MULTI_AXIS,
@@ -129,6 +132,20 @@ const int PEDAL_MAX = 1000;
 const int AUX_MIN = 0;
 const int AUX_MAX = 1000;
 
+// Let go of everything when the receiver goes quiet for this long (transmitter off or out of range).
+// It wakes once the signal has been steady for SIGNAL_WAKE_TIME.
+const unsigned long SIGNAL_SLEEP_TIME = 500; // ms
+const unsigned long SIGNAL_WAKE_TIME = 500;  // ms
+
+// The X6PM's receiver never goes quiet. With the transmitter off it parks steering and throttle
+// at FAILSAFE_PULSE and repeats the last buttons, so being parked there also counts as off.
+const uint16_t FAILSAFE_PULSE = 1504;      // us, as measured by this board
+const uint16_t FAILSAFE_TOLERANCE = 3;     // us
+const unsigned long FAILSAFE_TIME = 5000;  // ms
+
+// Buttons are ignored this long after waking. The transmitter glitches Aux0 as it switches on.
+const unsigned long WAKE_BUTTON_DELAY = 500; // ms
+
 const unsigned long TAP_LENGTH = 100; // How long a tap is held (ms)
 
 #if XBOX_MODE
@@ -141,13 +158,15 @@ const int XBOX_STEERING_SKIP = 150;
 const float XBOX_QUICK_EXPONENT = 0.9f; // Lower = more steering from a small turn of the wheel
 const float XBOX_QUICK_BOOST = 0.6f;    // Extra push while the wheel is moving
 
-// Xbox buttons for Aux0, Aux1, Aux2 (defaults suit GTA 6: look behind, enter/exit car, map)
+// Xbox buttons for Aux0, Aux1, Aux2 (defaults suit GTA 6: map, burnout, horn/nitrous)
 // Choices: BUTTON_A, _B, _X, _Y, _LB, _RB, _BACK, _START, _L3, _R3, DPAD_UP, _DOWN, _LEFT, _RIGHT
-const uint8_t XBOX_BUTTONS[] = {BUTTON_R3, BUTTON_Y, BUTTON_BACK};
+// BURNOUT holds the accelerator and brake at 100% while the button is on. Set its BUTTON_TAPS to false.
+const uint8_t BURNOUT = 255;
+const uint8_t XBOX_BUTTONS[] = {BUTTON_BACK, BURNOUT, BUTTON_L3};
 
 // The X6PM buttons latch on and off. false: held for as long as the button is on.
 // true: one short tap every time the button changes, on or off.
-const bool BUTTON_TAPS[] = {false, true, true};
+const bool BUTTON_TAPS[] = {true, false, false};
 #else
 // Keys for Aux0, Aux1, Aux2 when the Aux3 knob is at 0: look back, emergency brake, nitro
 const uint8_t KEYBOARD_KEYS[] = {KEY_DOWN_ARROW, ' ', KEY_LEFT_SHIFT};
@@ -188,6 +207,11 @@ ServoInputPin<AUX3_SIGNAL_PIN> aux3(PULSE_MIN, PULSE_MAX);         // AUX3 Setup
 PulseFilter throttleFilter(FILTER_MIN_ALPHA, FILTER_FAST_DELTA);
 PulseFilter steeringFilter(FILTER_MIN_ALPHA, FILTER_FAST_DELTA);
 bool steeringUpdated = false; // The latest update included a new steering pulse
+SignalWatch signalWatch(SIGNAL_SLEEP_TIME, SIGNAL_WAKE_TIME);
+FailsafeWatch failsafeWatch(FAILSAFE_PULSE, FAILSAFE_TOLERANCE, FAILSAFE_TIME);
+int watchedAux[] = {0, 0, 0}; // Button positions the last time one changed
+bool asleep = true;
+unsigned long wokeAt = 0;
 PulseFilter auxFilter[] = {
     PulseFilter(FILTER_MIN_ALPHA, FILTER_FAST_DELTA),
     PulseFilter(FILTER_MIN_ALPHA, FILTER_FAST_DELTA),
@@ -347,7 +371,24 @@ void loop()
   finishTaps();
 
   // Only do work when the receiver has delivered something new
-  if (!readChannels())
+  bool updated = readChannels();
+  bool present = signalWatch.update(millis());
+  bool parked = failsafeWatch.update(millis());
+  if (!present || parked)
+  {
+    if (!asleep)
+    {
+      asleep = true;
+      releaseAll();
+    }
+    return;
+  }
+  if (asleep)
+  {
+    asleep = false;
+    wokeAt = millis();
+  }
+  if (!updated)
   {
     return;
   }
@@ -361,7 +402,10 @@ void loop()
   processKnob(); // First, because it selects the pedal curve and button mode
   processSteering();
   processThrottle();
-  processButtons();
+  if (millis() - wokeAt >= WAKE_BUTTON_DELAY)
+  {
+    processButtons();
+  }
 
   // Only send the controller state if something changed
   if (stateChanged)
@@ -369,7 +413,7 @@ void loop()
     sendOutputs();
   }
 
-  write("\n");
+  logInput(F("\n"));
 }
 
 // Feed a new pulse, if there is one, to the channel's filter
@@ -387,9 +431,19 @@ bool readChannel(ServoInputSignal &channel, PulseFilter &filter)
 bool readChannels()
 {
   bool updated = false;
-  updated |= readChannel(throttle, throttleFilter);
+  if (readChannel(throttle, throttleFilter))
+  {
+    signalWatch.pulse(0, millis());
+    failsafeWatch.pulse(0, throttle.getPulse());
+    updated = true;
+  }
   steeringUpdated = readChannel(steering, steeringFilter);
-  updated |= steeringUpdated;
+  if (steeringUpdated)
+  {
+    signalWatch.pulse(1, millis());
+    failsafeWatch.pulse(1, steering.getPulse());
+    updated = true;
+  }
   updated |= readChannel(aux0, auxFilter[0]);
   updated |= readChannel(aux1, auxFilter[1]);
   updated |= readChannel(aux2, auxFilter[2]);
@@ -406,6 +460,11 @@ bool readChannels()
       return false;
     }
     auxInput[i] = (int)(mapFloat(auxFilter[i].value(), PULSE_MIN, PULSE_MAX, AUX_MIN, AUX_MAX) + 0.5f);
+    if (i < BUTTON_COUNT && abs(auxInput[i] - watchedAux[i]) > BUTTON_ON_LEVEL)
+    {
+      watchedAux[i] = auxInput[i];
+      failsafeWatch.active(millis());
+    }
   }
   return true;
 }
@@ -416,13 +475,13 @@ void readDipSwitches()
   dip2 = digitalRead(DIP2_PIN) == ON;
   dip3 = digitalRead(DIP3_PIN) == ON;
 
-  write("Dip1: ");
-  write(dip1);
-  write(", Dip2: ");
-  write(dip2);
-  write(", Dip3: ");
-  write(dip3);
-  write(", ");
+  logInput(F("Dip1: "));
+  logInput(dip1);
+  logInput(F(", Dip2: "));
+  logInput(dip2);
+  logInput(F(", Dip3: "));
+  logInput(dip3);
+  logInput(F(", "));
 
   // Update the steering exponential
   steeringExponential = dip1;
@@ -434,8 +493,8 @@ void readDipSwitches()
 
 void processKnob()
 {
-  write("Aux3: ");
-  write(auxInput[3]);
+  logInput(F("Aux3: "));
+  logInput(auxInput[3]);
 
   // Follow the knob in small steps so noise doesn't wobble the curves
   if (abs(auxInput[3] - knobValue) >= KNOB_STEP)
@@ -475,8 +534,8 @@ void processSteering()
   // Steering position -1000 to 1000, left to right. Flipped to reverse the servo.
   float position = -pulseToAxis(steeringFilter.value(), PULSE_MIN, steeringCenter, PULSE_MAX);
   steeringInput = (int)position;
-  write(", S_In: ");
-  write(steeringInput);
+  logInput(F(", S_In: "));
+  logInput(steeringInput);
 
   float value = steeringDeadzone.update(position);
   if (value != 0)
@@ -514,8 +573,8 @@ void processThrottle()
   // Throttle position -1000-0 Brake 0-1000 Accelerator.
   float position = pulseToAxis(throttleFilter.value(), PULSE_MIN, throttleCenter, PULSE_MAX);
   throttleInput = (int)position;
-  write(", T_In: ");
-  write(throttleInput);
+  logInput(F(", T_In: "));
+  logInput(throttleInput);
 
   float value = throttleDeadzone.update(position);
   if (value != 0)
@@ -561,10 +620,10 @@ void processButtons()
 {
   for (int i = 0; i < BUTTON_COUNT; i++)
   {
-    write(", Aux");
-    write(i);
-    write(": ");
-    write(auxInput[i]);
+    logInput(F(", Aux"));
+    logInput(i);
+    logInput(F(": "));
+    logInput(auxInput[i]);
 
     bool pressed = buttonLevel[i].update(auxInput[i]) == BUTTON_ACTIVE_HIGH;
     if (pressed == buttonState[i])
@@ -603,6 +662,25 @@ void startTap(int button)
   outputButton(button, true);
   toggleTXLED();
   stateChanged = true;
+}
+
+// Center the steering, release the pedals and let go of every button
+void releaseAll()
+{
+  lastSteeringOutput = 0;
+  lastAcceleratorOutput = 0;
+  lastBrakeOutput = 0;
+  for (int i = 0; i < BUTTON_COUNT; i++)
+  {
+    tapActive[i] = false;
+    buttonState[i] = false;
+    outputButton(i, false);
+  }
+  buttonsReady = false; // Whatever the buttons read on waking is not a press
+  outputSteering(0);
+  outputAccelerator(0);
+  outputBrake(0);
+  sendOutputs();
 }
 
 // Let go of finished taps. Runs every loop so a lost signal can't leave one held.
@@ -651,9 +729,23 @@ void beginOutputs()
 }
 
 void outputSteering(int value) { XInput.setJoystickX(JOY_LEFT, value); }
-void outputAccelerator(int value) { XInput.setTrigger(TRIGGER_RIGHT, value); }
-void outputBrake(int value) { XInput.setTrigger(TRIGGER_LEFT, value); }
-void outputButton(int button, bool pressed) { XInput.setButton(XBOX_BUTTONS[button], pressed); }
+bool burnout = false; // Both pedals are held at 100%
+
+void outputAccelerator(int value) { XInput.setTrigger(TRIGGER_RIGHT, burnout ? PEDAL_MAX : value); }
+void outputBrake(int value) { XInput.setTrigger(TRIGGER_LEFT, burnout ? PEDAL_MAX : value); }
+
+void outputButton(int button, bool pressed)
+{
+  if (XBOX_BUTTONS[button] != BURNOUT)
+  {
+    XInput.setButton(XBOX_BUTTONS[button], pressed);
+    return;
+  }
+  // Switching off goes straight back to wherever the trigger is now
+  burnout = pressed;
+  outputAccelerator(lastAcceleratorOutput);
+  outputBrake(lastBrakeOutput);
+}
 void sendOutputs() { XInput.send(); }
 
 #else
@@ -786,55 +878,5 @@ void clearLEDs()
     txLedState = false;
     digitalWrite(TXLED, OFF);
     lastToggleTX = currentMillis;
-  }
-}
-
-void write(String message, bool newLine = false)
-{
-  if (!inputLoggingEnabled)
-    return;
-  Serial.print(message);
-  if (newLine)
-  {
-    Serial.println();
-  }
-}
-
-void write(int message, bool newLine = false)
-{
-  if (!inputLoggingEnabled)
-    return;
-  char formattedMessage[6]; // 5 characters + null terminator
-  sprintf(formattedMessage, "%5d", message);
-  Serial.print(formattedMessage);
-  if (newLine)
-  {
-    Serial.println();
-  }
-}
-
-void write(float message, bool newLine = false)
-{
-  if (!inputLoggingEnabled)
-    return;
-  char formattedMessage[10];                   // Adjust size as needed for your float formatting
-  sprintf(formattedMessage, "%5.2f", message); // Adjust format as needed
-  Serial.print(formattedMessage);
-  if (newLine)
-  {
-    Serial.println();
-  }
-}
-
-void write(unsigned long message, bool newLine = false)
-{
-  if (!inputLoggingEnabled)
-    return;
-  char formattedMessage[10];                  // Adjust size as needed for your long formatting
-  sprintf(formattedMessage, "%5ld", message); // Adjust format as needed
-  Serial.print(formattedMessage);
-  if (newLine)
-  {
-    Serial.println();
   }
 }

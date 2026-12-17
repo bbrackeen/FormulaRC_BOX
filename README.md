@@ -17,7 +17,7 @@ The same sketch can act as a wired Xbox 360 controller.
 | Steering | Left stick, left/right |
 | Throttle | Right trigger |
 | Brake | Left trigger |
-| Aux0, Aux1, Aux2 buttons | R3 (look behind), Y (enter/exit car), View (map). Change `XBOX_BUTTONS` to suit the game. R3 is held while the button is on, Y and View tap once per press (`BUTTON_TAPS`) |
+| Aux0, Aux1, Aux2 buttons | View (map), burnout (accelerator and brake both at 100%), L3 (horn/nitrous). Change `XBOX_BUTTONS` to suit the game. Burnout and L3 stay on while the button is on, View taps once per press (`BUTTON_TAPS`) |
 | Aux3 knob | Steering response. 0 is gentle, turn it up for quicker steering. Pedals are always linear |
 
 To build it:
@@ -50,6 +50,7 @@ To build it:
 - **Steering and Throttle Deadzones:** Keeps long high-speed straights dead steady by reducing the noise at the zero point, while allowing for gentle corrections.
 - **Runtime Dip Switches:** There are 3 dip switches configured for runtime to turn the steering/Accelerator/Brake curves On/Off. If you don't like the way the curves work, tune them yourself, or turn them off.
 - **Performance Optimizations:** Smart state change detection ensures joystick updates are only sent when inputs actually change, reducing USB traffic and improving responsiveness.
+- **Sleep When the Transmitter Is Off:** The steering centers and every pedal and button is let go half a second after the receiver stops sending, or 5 seconds after it parks at its transmitter-off position. The X6PM's receiver does the second (`FAILSAFE_PULSE`). It wakes as soon as you move a control or press a button.
 - **Steady Idle:** Each channel is filtered, and the wheel and trigger centers are measured at startup. **Leave the wheel and trigger alone until the LEDs flash 3 times.** If you are holding them, the standard 1500us center is used instead.
 
 ## Hardware Requirements - Everything found on Amazon
