@@ -47,7 +47,7 @@ The receiver's channels should match the Micro's wiring: throttle was on Micro p
 
 Pin 1 is at the top left with the USB connector facing up. Pin 40 is at the top right.
 
-Optional: a push button between pin 19 (GP14) and pin 18 (GND) switches modes, for use in a case.
+Optional: a push button between pin 19 (GP14) and ground does the same as BOOTSEL, for use in a case. No resistor is needed.
 
 ### Steering pot
 
@@ -107,6 +107,10 @@ Try the Pico on its own before wiring anything.
 ## Switching modes
 
 Tap **BOOTSEL** (or your GP14 button) while the Pico is running. It moves to the next mode, remembers it and reconnects. The light blinks the new mode number.
+
+## RGB strip on or off
+
+Hold the same button for 1 second. The board remembers this when unplugged.
 
 ## Changing a mode
 

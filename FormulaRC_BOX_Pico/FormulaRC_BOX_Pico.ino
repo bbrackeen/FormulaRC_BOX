@@ -4,6 +4,7 @@
   wheel. Four modes are stored on the board. Wiring and instructions: README.md in this folder.
 
   Switch modes: tap the Pico's BOOTSEL button (or a button from GP14 to GND).
+  RGB strip on or off: hold that button for 1 second.
   Change a mode: switch to a wheel mode, open a serial monitor and type help.
 
   Arduino IDE: board "Raspberry Pi Pico", Tools > USB Stack > "Adafruit TinyUSB".
@@ -86,6 +87,14 @@ bool xboxMode() { return activeProfile().output == OUTPUT_XBOX; }
 
 // ----- Settings storage -----
 
+// The strip can be switched off. This is kept apart from the settings so that changing it
+// doesn't restart USB.
+const int STRIP_OFF_ADDRESS = 1000;
+const uint8_t STRIP_OFF_MARK = 0xA5;
+bool stripOn = true;
+
+static_assert(sizeof(Settings) <= STRIP_OFF_ADDRESS, "The settings have grown into the strip switch");
+
 void loadSettings()
 {
   EEPROM.begin(1024);
@@ -93,6 +102,7 @@ void loadSettings()
   if (!settingsValid(settings))
     settings = defaultSettings();
   draft = settings;
+  stripOn = EEPROM.read(STRIP_OFF_ADDRESS) != STRIP_OFF_MARK;
 }
 
 // Stores the settings and restarts, because USB can only change type on a fresh connection
@@ -180,26 +190,41 @@ void sendWheel()
 
 // ----- Mode button and light -----
 
+bool buttonDown() { return BOOTSEL || digitalRead(MODE_PIN) == LOW; }
+
+void toggleStrip()
+{
+  stripOn = !stripOn;
+  EEPROM.write(STRIP_OFF_ADDRESS, stripOn ? 0 : STRIP_OFF_MARK);
+  EEPROM.commit();
+}
+
 void checkModeButton(uint32_t now)
 {
   static uint32_t lastCheck = 0;
   static int held = 0;
   static bool released = false; // Ignore a button still held from power-up
+  static bool longPress = false;
   if (now - lastCheck < 20)
     return;
   lastCheck = now;
 
-  if (BOOTSEL || digitalRead(MODE_PIN) == LOW)
+  if (buttonDown())
   {
-    held++;
+    if (++held == 50 && released) // 1 second
+    {
+      longPress = true;
+      toggleStrip();
+    }
     return;
   }
-  if (released && held >= 3) // 60ms or more
+  if (released && held >= 3 && !longPress) // A tap of 60ms or more
   {
     settings.mode = (settings.mode + 1) % MODE_COUNT;
     saveAndRestart(settings);
   }
   released = true;
+  longPress = false;
   held = 0;
 }
 
@@ -241,8 +266,9 @@ void updateStrip(uint32_t now)
   if (now - lastUpdate < 20)
     return;
   lastUpdate = now;
-  Color leds[STRIP_LEDS];
-  stripColors(settings, *controller, now, leds, screenWriter.showingPot() ? controller->potPercent() : -1);
+  Color leds[STRIP_LEDS] = {};
+  if (stripOn)
+    stripColors(settings, *controller, now, leds, screenWriter.showingPot() ? controller->potPercent() : -1);
   strip.show(leds);
 }
 
