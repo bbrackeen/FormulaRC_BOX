@@ -27,6 +27,9 @@ public:
     mutex_exit(&lock);
   }
 
+  // First core. Off blanks the screen and its backlight, to save power.
+  void setOn(bool on) { wantOn = on; }
+
   // Second core
   void begin(uint8_t sda, uint8_t scl)
   {
@@ -43,6 +46,26 @@ public:
     if (!address && !connect())
     {
       delay(1000);
+      return;
+    }
+
+    bool want = wantOn;
+    if (want != isOn)
+    {
+      backlight = want ? BACKLIGHT_ON : 0;
+      Wire.beginTransmission(address);
+      queue(want ? 0x0C : 0x08, 0); // Display on or off
+      if (Wire.endTransmission() != 0)
+      {
+        address = 0;
+        return;
+      }
+      isOn = want;
+      memset(current.lines, 0, sizeof(current.lines)); // Draw both lines again
+    }
+    if (!isOn)
+    {
+      delay(50);
       return;
     }
 
@@ -70,7 +93,7 @@ private:
   // How the board's eight outputs are wired to the LCD
   static const uint8_t TEXT = 0x01;
   static const uint8_t ENABLE = 0x04;
-  static const uint8_t BACKLIGHT = 0x08;
+  static const uint8_t BACKLIGHT_ON = 0x08;
 
   bool connect()
   {
@@ -91,6 +114,8 @@ private:
   // The standard sequence for switching an HD44780 to 4 wires from any state
   bool start()
   {
+    backlight = BACKLIGHT_ON; // run() switches it off again if it should be
+    isOn = true;
     static const uint8_t COMMANDS[] = {0x28, 0x0C, 0x06, 0x01}; // 2 lines, on, left to right, clear
     for (int i = 0; i < 3; i++)
     {
@@ -116,8 +141,8 @@ private:
   bool sendNibble(uint8_t bits)
   {
     Wire.beginTransmission(address);
-    Wire.write(bits | BACKLIGHT | ENABLE);
-    Wire.write(bits | BACKLIGHT);
+    Wire.write(bits | backlight | ENABLE);
+    Wire.write(bits | backlight);
     return Wire.endTransmission() == 0;
   }
 
@@ -126,8 +151,8 @@ private:
     uint8_t halves[2] = {(uint8_t)(value & 0xF0), (uint8_t)(value << 4)};
     for (uint8_t half : halves)
     {
-      Wire.write(half | flags | BACKLIGHT | ENABLE);
-      Wire.write(half | flags | BACKLIGHT);
+      Wire.write(half | flags | backlight | ENABLE);
+      Wire.write(half | flags | backlight);
     }
   }
 
@@ -145,6 +170,9 @@ private:
   bool ready = false;
   ScreenText current;
   uint8_t address = 0; // 0 until the screen is found
+  uint8_t backlight = BACKLIGHT_ON;
+  bool isOn = true;
+  volatile bool wantOn = true;
 };
 
 #endif

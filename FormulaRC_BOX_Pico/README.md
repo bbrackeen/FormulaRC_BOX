@@ -108,9 +108,9 @@ Try the Pico on its own before wiring anything.
 
 Tap **BOOTSEL** (or your GP14 button) while the Pico is running. It moves to the next mode, remembers it and reconnects. The light blinks the new mode number.
 
-## RGB strip on or off
+## Screen and RGB strip on or off
 
-Hold the same button for 1 second. The board remembers this when unplugged.
+Hold the same button for 1 second to turn both off and save power, for example when a headset powers the board. The board remembers this when unplugged.
 
 ## Changing a mode
 

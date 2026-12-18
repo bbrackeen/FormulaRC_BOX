@@ -4,7 +4,7 @@
   wheel. Four modes are stored on the board. Wiring and instructions: README.md in this folder.
 
   Switch modes: tap the Pico's BOOTSEL button (or a button from GP14 to GND).
-  RGB strip on or off: hold that button for 1 second.
+  Screen and RGB strip on or off: hold that button for 1 second.
   Change a mode: switch to a wheel mode, open a serial monitor and type help.
 
   Arduino IDE: board "Raspberry Pi Pico", Tools > USB Stack > "Adafruit TinyUSB".
@@ -87,13 +87,13 @@ bool xboxMode() { return activeProfile().output == OUTPUT_XBOX; }
 
 // ----- Settings storage -----
 
-// The strip can be switched off. This is kept apart from the settings so that changing it
+// The screen and strip can be switched off to save power. This is kept apart from the settings so that changing it
 // doesn't restart USB.
-const int STRIP_OFF_ADDRESS = 1000;
-const uint8_t STRIP_OFF_MARK = 0xA5;
-bool stripOn = true;
+const int LIGHTS_OFF_ADDRESS = 1000;
+const uint8_t LIGHTS_OFF_MARK = 0xA5;
+bool lightsOn = true;
 
-static_assert(sizeof(Settings) <= STRIP_OFF_ADDRESS, "The settings have grown into the strip switch");
+static_assert(sizeof(Settings) <= LIGHTS_OFF_ADDRESS, "The settings have grown into the lights switch");
 
 void loadSettings()
 {
@@ -102,7 +102,8 @@ void loadSettings()
   if (!settingsValid(settings))
     settings = defaultSettings();
   draft = settings;
-  stripOn = EEPROM.read(STRIP_OFF_ADDRESS) != STRIP_OFF_MARK;
+  lightsOn = EEPROM.read(LIGHTS_OFF_ADDRESS) != LIGHTS_OFF_MARK;
+  screen.setOn(lightsOn);
 }
 
 // Stores the settings and restarts, because USB can only change type on a fresh connection
@@ -192,10 +193,11 @@ void sendWheel()
 
 bool buttonDown() { return BOOTSEL || digitalRead(MODE_PIN) == LOW; }
 
-void toggleStrip()
+void toggleLights()
 {
-  stripOn = !stripOn;
-  EEPROM.write(STRIP_OFF_ADDRESS, stripOn ? 0 : STRIP_OFF_MARK);
+  lightsOn = !lightsOn;
+  screen.setOn(lightsOn);
+  EEPROM.write(LIGHTS_OFF_ADDRESS, lightsOn ? 0 : LIGHTS_OFF_MARK);
   EEPROM.commit();
 }
 
@@ -214,7 +216,7 @@ void checkModeButton(uint32_t now)
     if (++held == 50 && released) // 1 second
     {
       longPress = true;
-      toggleStrip();
+      toggleLights();
     }
     return;
   }
@@ -267,7 +269,7 @@ void updateStrip(uint32_t now)
     return;
   lastUpdate = now;
   Color leds[STRIP_LEDS] = {};
-  if (stripOn)
+  if (lightsOn)
     stripColors(settings, *controller, now, leds, screenWriter.showingPot() ? controller->potPercent() : -1);
   strip.show(leds);
 }
