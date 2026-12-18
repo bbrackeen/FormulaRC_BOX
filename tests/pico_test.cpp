@@ -7,6 +7,8 @@
 
 #include "../FormulaRC_BOX_Pico/Console.h"
 #include "../FormulaRC_BOX_Pico/RcController.h"
+#include "../FormulaRC_BOX_Pico/ScreenText.h"
+#include "../FormulaRC_BOX_Pico/StripColors.h"
 
 int failures = 0;
 void check(bool ok, const char *what)
@@ -72,6 +74,8 @@ bool matchesMicro(int mode)
 {
   Settings s = inMode(mode);
   bool xbox = s.profiles[mode].output == OUTPUT_XBOX;
+  if (xbox)
+    s.profiles[mode].knob = KNOB_STEERING; // The Micro has no pot or camera control
   bool pedalCurve = s.profiles[mode].knob == KNOB_PEDALS;
   RcController rc(s);
   for (uint32_t t = 0; t < 2000; t += 20)
@@ -386,7 +390,7 @@ void testTransmitterOff()
 void testReports()
 {
   Settings s = inMode(0);
-  Outputs out = {1000, 1000, 0, {true, true, true}};
+  Outputs out = {1000, 1000, 0, 0, {true, true, true}};
   uint8_t xbox[20];
   buildXboxReport(s.profiles[0], out, xbox);
   check(xbox[0] == 0 && xbox[1] == 20, "Xbox report header");
@@ -397,10 +401,10 @@ void testReports()
   check((int16_t)(xbox[6] | xbox[7] << 8) == -32767, "Xbox full left");
 
   uint8_t wheel[9];
-  Outputs rest = {0, 0, 0, {false, false, false}};
+  Outputs rest = {0, 0, 0, 0, {false, false, false}};
   buildWheelReport(s.profiles[1], rest, wheel);
   check(wheel[0] == 0 && axis(wheel, 0) == 65535 && axis(wheel, 1) == 65535 && axis(wheel, 2) == 65535 && axis(wheel, 3) == 32767, "wheel at rest");
-  Outputs full = {1000, 1000, 0, {true, false, true}};
+  Outputs full = {1000, 1000, 0, 0, {true, false, true}};
   buildWheelReport(s.profiles[1], full, wheel);
   check(wheel[0] == 5 && axis(wheel, 0) == 0 && axis(wheel, 1) == 65535 && axis(wheel, 3) == 65535, "sim mode drives the throttle axis");
   buildWheelReport(s.profiles[2], full, wheel);
@@ -486,6 +490,299 @@ bool sameFile(const char *a, const char *b)
   return text[0] == text[1];
 }
 
+// Runs the rig with the screen attached, updating it every 100ms like the sketch does
+struct ScreenRig
+{
+  Settings settings;
+  Rig rig;
+  ScreenWriter writer;
+  ScreenText text;
+
+  ScreenRig(int mode) : settings(inMode(mode)), rig(settings) {}
+
+  void run(int ms)
+  {
+    for (int t = 0; t < ms; t++)
+    {
+      rig.run(1);
+      writer.watch(rig.rc.outputs(), rig.now);
+      if (rig.now % 100 == 0)
+        text = writer.write(settings, rig.rc, rig.now);
+    }
+  }
+
+  void shows(const char *top, const char *bottom, const char *what)
+  {
+    bool ok = strcmp(text.lines[0], top) == 0 && strcmp(text.lines[1], bottom) == 0;
+    check(ok, what);
+    if (!ok)
+      printf("      [%s] [%s]\n", text.lines[0], text.lines[1]);
+  }
+};
+
+void testScreen()
+{
+  ScreenRig s(0);
+  for (int c = 0; c < CHANNEL_COUNT; c++)
+    s.rig.connected[c] = false;
+  s.run(300);
+  s.shows("1 Xbox   STR  0%", "No receiver     ", "screen: no receiver");
+  for (int c = 0; c < CHANNEL_COUNT; c++)
+    s.rig.connected[c] = true;
+  s.rig.width[CH_THROTTLE] = 1510;
+  s.run(1200);
+  s.shows("1 Xbox   STR  0%", "Hands off...    ", "screen: measuring centers");
+  s.rig.rc.setPot(420);
+  s.run(4000);
+  s.shows("1 Xbox   STR 42%", "Ready           ", "screen: ready, with the knob setting");
+  s.rig.rc.setPot(1000);
+  s.rig.width[CH_STEERING] = 1000;
+  s.rig.width[CH_THROTTLE] = 2000;
+  s.run(2000);
+  s.shows("1 Xbox   STR100%", "R100%   GAS 100%", "screen: steering and gas");
+  s.rig.width[CH_STEERING] = 2000;
+  s.rig.width[CH_THROTTLE] = 1000;
+  s.run(1000);
+  s.shows("1 Xbox   STR100%", "L100%   BRK 100%", "screen: the other way and brake");
+  s.rig.width[CH_STEERING] = 1500;
+  s.rig.width[CH_THROTTLE] = 1510;
+  s.rig.width[CH_BUTTON1] = 1000;
+  s.run(400);
+  s.shows("1 Xbox   STR100%", "MAP             ", "screen: a 100ms map tap stays long enough to read");
+  s.run(1000);
+  s.shows("1 Xbox   STR100%", "Ready           ", "screen: then it clears");
+  s.rig.width[CH_BUTTON2] = s.rig.width[CH_BUTTON3] = 1000;
+  s.run(1000);
+  s.shows("1 Xbox   STR100%", "BURN NOS        ", "screen: burnout and nitrous left on");
+  for (int c = 0; c < CHANNEL_COUNT; c++)
+    s.rig.connected[c] = false;
+  s.run(1500);
+  s.shows("1 Xbox   STR100%", "Asleep          ", "screen: asleep");
+
+  ScreenRig sim(1);
+  sim.rig.width[CH_KNOB] = 2000;
+  sim.rig.width[CH_THROTTLE] = 1510;
+  for (int i = 0; i < BUTTON_COUNT; i++)
+    sim.rig.width[CH_BUTTON1 + i] = 1000;
+  sim.run(4000);
+  sim.shows("2 Sim wheel 100%", "B1 B2 B3        ", "screen: sim wheel fits");
+
+  ScreenRig arcade(2);
+  arcade.rig.width[CH_THROTTLE] = 1510;
+  for (int i = 0; i < BUTTON_COUNT; i++)
+    arcade.rig.width[CH_BUTTON1 + i] = 1000;
+  arcade.run(4000);
+  arcade.shows("3 Arcade wheel  ", "DOWN SPACE SHIFT", "screen: arcade wheel fits exactly");
+
+  // Nothing a user can set may overflow the line
+  bool fits = true;
+  for (int mode = 0; mode < MODE_COUNT; mode++)
+  {
+    for (int a = 0; a < ACTION_COUNT; a++)
+    {
+      ScreenRig any(mode);
+      strcpy(any.settings.profiles[mode].name, "FifteenLetters!");
+      for (int i = 0; i < BUTTON_COUNT; i++)
+      {
+        any.settings.profiles[mode].buttons[i] = {ACTIONS[a].type, ACTIONS[a].code, 0};
+        any.rig.width[CH_BUTTON1 + i] = 1000;
+      }
+      any.run(3000);
+      fits = fits && strlen(any.text.lines[0]) == SCREEN_WIDTH && strlen(any.text.lines[1]) == SCREEN_WIDTH;
+    }
+  }
+  check(fits, "screen: every mode and button label fits");
+}
+
+void testPot()
+{
+  // At any position, the pot must steer exactly as the transmitter's knob did
+  bool same = true;
+  for (int percent = 5; percent <= 100; percent += 5)
+  {
+    Settings old = inMode(0), s = inMode(0);
+    old.profiles[0].knob = KNOB_STEERING;
+    Rig knob(old), pot(s);
+    knob.width[CH_KNOB] = 1000 + percent * 10;
+    pot.width[CH_KNOB] = 1500;
+    pot.rc.setPot(percent * 10.0f);
+    knob.run(4000);
+    pot.run(4000);
+    for (int width = 1000; width <= 2000; width += 50)
+    {
+      knob.width[CH_STEERING] = pot.width[CH_STEERING] = width;
+      for (int i = 0; i < 60; i++)
+      {
+        knob.run(10);
+        pot.run(10);
+        same = same && abs(knob.rc.outputs().steering - pot.rc.outputs().steering) <= 1;
+      }
+    }
+  }
+  check(same, "pot: steers the same as the knob did, at every position");
+
+  Rig rig(inMode(0));
+  rig.rc.setPot(500);
+  rig.width[CH_STEERING] = 1300;
+  rig.width[CH_THROTTLE] = 1700;
+  rig.run(5000);
+  rig.changes = 0;
+  for (int i = 0; i < 2000; i++)
+  {
+    rig.rc.setPot(500.0f + rand() % 21 - 10);
+    rig.run(10);
+  }
+  check(rig.rc.outputs().steering > 0 && rig.changes == 0, "pot: noise changes nothing");
+  rig.rc.setPot(12);
+  check(rig.rc.potPercent() == 0, "pot: reaches 0%");
+  rig.rc.setPot(990);
+  check(rig.rc.potPercent() == 100, "pot: reaches 100%");
+
+  ScreenRig s(0);
+  s.rig.width[CH_THROTTLE] = 1510; // Not where the receiver parks, or it would go to sleep
+  s.rig.width[CH_KNOB] = 1500;
+  s.rig.rc.setPot(400);
+  s.run(4000);
+  s.shows("1 Xbox   STR 40%", "Ready           ", "pot: no message until it's turned");
+  s.rig.rc.setPot(650);
+  s.run(500);
+  s.shows("1 Xbox   STR 65%", "Steering     65%", "pot: shown while it's turned");
+  s.run(2000);
+  s.shows("1 Xbox   STR 65%", "Ready           ", "pot: then it clears");
+}
+
+void testLook()
+{
+  ScreenRig s(0);
+  Rig &rig = s.rig;
+  const Outputs &out = rig.rc.outputs();
+  rig.width[CH_THROTTLE] = 1510;
+  rig.width[CH_KNOB] = 1000;
+  s.run(4000);
+  check(rig.rc.state() == RC_READY && out.look == 0, "look: a knob left to one side doesn't spin the camera at power-up");
+  rig.width[CH_KNOB] = 1500;
+  s.run(500);
+  check(out.look == 0, "look: still at the center");
+  rig.width[CH_KNOB] = 2000;
+  s.run(500);
+  uint8_t report[20];
+  buildXboxReport(s.settings.profiles[0], out, report);
+  check(out.look == 1000 && report[10] == 0xFF && report[11] == 0x7F, "look: full right on the right stick");
+  check(report[6] == 0 && report[7] == 0 && report[12] == 0 && report[13] == 0, "look: nothing else moves");
+  s.shows("1 Xbox     LOOK>", "Ready           ", "look: shown on the screen");
+  rig.width[CH_KNOB] = 1000;
+  s.run(500);
+  buildXboxReport(s.settings.profiles[0], out, report);
+  check(out.look == -1000 && (int16_t)(report[10] | report[11] << 8) == -32767, "look: full left");
+  rig.width[CH_KNOB] = 1600;
+  s.run(500);
+  check(out.look > 200 && out.look < 400, "look: a small turn looks slowly");
+
+  rig.width[CH_KNOB] = 1550;
+  s.run(500);
+  rig.noise = 4;
+  rig.changes = 0;
+  s.run(20000);
+  check(out.look == 0 && rig.changes == 0, "look: the center is wide and steady");
+  rig.noise = 0;
+
+  rig.width[CH_KNOB] = 2000;
+  s.run(500);
+  for (int c = 0; c < CHANNEL_COUNT; c++)
+    rig.connected[c] = false;
+  s.run(600);
+  check(out.look == 0, "look: lets go when the signal stops");
+  for (int c = 0; c < CHANNEL_COUNT; c++)
+    rig.connected[c] = true;
+  s.run(2000);
+  check(rig.rc.state() == RC_READY && out.look == 0, "look: and stays still on waking until the knob is centered");
+
+  Rig unplugged(inMode(0));
+  unplugged.connected[CH_KNOB] = false;
+  unplugged.run(4000);
+  check(unplugged.rc.outputs().look == 0, "look: no knob connected, no camera movement");
+}
+
+void testStrip()
+{
+  Color leds[STRIP_LEDS];
+  Settings s = inMode(0);
+  Rig rig(s);
+  auto lit = [&](bool throttle) {
+    stripColors(s, rig.rc, rig.now, leds);
+    if (leds[0].r + leds[0].g + leds[0].b == 32)
+      return 0; // The rainbow
+    int count = 0;
+    for (int i = 0; i < STRIP_LEDS; i++)
+      count += throttle ? leds[i].r + leds[i].g >= 30 : leds[i].r == 50;
+    return count;
+  };
+  rig.run(4000);
+  check(lit(true) == 0, "strip: gauge empty at rest");
+  rig.width[CH_THROTTLE] = 1508 + 8;
+  rig.run(500);
+  check(lit(true) == 0, "strip: a wandering trigger doesn't light it");
+  rig.width[CH_THROTTLE] = 1745;
+  rig.run(500);
+  check(lit(true) == 4, "strip: half gas lights half");
+  rig.width[CH_THROTTLE] = 2000;
+  rig.run(500);
+  check(lit(true) == STRIP_LEDS && leds[0].g == 40 && leds[STRIP_LEDS - 1].r == 55, "strip: full gas runs green to red");
+  rig.width[CH_THROTTLE] = 1000;
+  rig.run(500);
+  check(lit(false) == STRIP_LEDS, "strip: full brake is all red");
+
+  // The pot bar
+  auto bar = [&](int percent) {
+    stripColors(s, rig.rc, rig.now, leds, percent);
+    int total = 0;
+    for (int i = 0; i < STRIP_LEDS; i++)
+      total += leds[i].b;
+    return total;
+  };
+  bool grows = bar(0) == 0;
+  for (int percent = 2; percent <= 100; percent += 2)
+    grows = grows && bar(percent) > bar(percent - 2);
+  check(grows, "strip: the pot bar grows with every 2%");
+  bar(50);
+  check(leds[3].b == 35 && leds[4].b == 0 && leds[4].r == 2, "strip: half the bar at 50%");
+  bar(100);
+  check(leds[STRIP_LEDS - 1].b == 35 && leds[0].r + leds[0].g + leds[0].b <= STRIP_LED_LIMIT, "strip: full bar at 100%");
+  ScreenRig turned(0);
+  turned.rig.width[CH_THROTTLE] = 2000; // Even at full gas
+  turned.rig.rc.setPot(300);
+  turned.run(4000);
+  check(!turned.writer.showingPot(), "strip: no bar until the pot is turned");
+  turned.rig.rc.setPot(600);
+  turned.run(300);
+  check(turned.writer.showingPot(), "strip: bar while the pot is turned");
+  turned.run(2000);
+  check(!turned.writer.showingPot(), "strip: bar goes away again");
+
+  // Every state, pedal position, mode and button, at many moments
+  int brightest = 0;
+  for (int mode = 0; mode < MODE_COUNT; mode++)
+  {
+    for (int buttons = 0; buttons < 8; buttons++)
+    {
+      Settings any = inMode(mode);
+      Rig r(any);
+      for (int i = 0; i < BUTTON_COUNT; i++)
+        r.width[CH_BUTTON1 + i] = buttons >> i & 1 ? 1000 : 2000;
+      for (int t = 0; t < 8000; t += 10)
+      {
+        if (t > 4000)
+          r.width[CH_THROTTLE] = 1000 + (t - 4000) / 4;
+        r.run(10);
+        stripColors(any, r.rc, r.now, leds);
+        for (const Color &c : leds)
+          brightest = c.r + c.g + c.b > brightest ? c.r + c.g + c.b : brightest;
+      }
+    }
+  }
+  check(brightest > 0 && brightest <= STRIP_LED_LIMIT, "strip: never brighter than its power limit");
+}
+
 int main()
 {
   srand(1);
@@ -497,6 +794,10 @@ int main()
   testReports();
   testSettings();
   testConsole();
+  testScreen();
+  testPot();
+  testLook();
+  testStrip();
   check(sameFile("RcSignal.h", "FormulaRC_BOX_Pico/RcSignal.h"), "both copies of RcSignal.h match (run from the repo's main folder)");
   printf("\n%s\n", failures ? "SOME TESTS FAILED" : "All tests passed");
   return failures ? 1 : 0;

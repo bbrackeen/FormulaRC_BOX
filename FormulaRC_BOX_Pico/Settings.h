@@ -21,6 +21,7 @@ const uint8_t OUTPUT_WHEEL = 1;
 const uint8_t KNOB_NONE = 0;
 const uint8_t KNOB_STEERING = 1; // 0 is gentle, full is quick
 const uint8_t KNOB_PEDALS = 2;   // 0 is linear, full is the strongest pedal curve
+const uint8_t KNOB_LOOK = 3;     // Turns the camera (right stick). Xbox modes only.
 
 // Which wheel axis the throttle drives. F1 reads throttle, NFS reads accelerator.
 const uint8_t AXIS_THROTTLE = 0;
@@ -66,7 +67,7 @@ struct Settings
 };
 
 const uint32_t SETTINGS_MAGIC = 0x46524342; // "FRCB"
-const uint16_t SETTINGS_VERSION = 1;        // Raise this when the layout changes
+const uint16_t SETTINGS_VERSION = 2;        // Raise this when the layout or defaults change
 
 // ----- Names -----
 
@@ -171,13 +172,13 @@ struct ChoiceField
 {
   const char *name;
   uint8_t Profile::*value;
-  const char *choices[3];
+  const char *choices[4];
 };
 
 const ChoiceField CHOICE_FIELDS[] = {
-    {"output", &Profile::output, {"xbox", "wheel", nullptr}},
-    {"knob", &Profile::knob, {"none", "steering", "pedals"}},
-    {"throttle", &Profile::pedalAxis, {"throttle", "accelerator", nullptr}},
+    {"output", &Profile::output, {"xbox", "wheel", nullptr, nullptr}},
+    {"knob", &Profile::knob, {"none", "steering", "pedals", "look"}},
+    {"throttle", &Profile::pedalAxis, {"throttle", "accelerator", nullptr, nullptr}},
 };
 const int CHOICE_FIELD_COUNT = sizeof(CHOICE_FIELDS) / sizeof(CHOICE_FIELDS[0]);
 
@@ -194,8 +195,9 @@ inline Settings defaultSettings()
   s.buttonsActiveHigh = 0;
   s.tapMs = 100;
 
-  // Mode 1: GTA 6 and other games that expect a gamepad. Matches the Micro's Xbox build.
-  Profile xbox = {"Xbox", OUTPUT_XBOX, KNOB_STEERING, AXIS_THROTTLE,
+  // Mode 1: GTA 6 and other games that expect a gamepad. Drives like the Micro's Xbox build,
+  // with steering quickness on the board's pot so the transmitter's knob can turn the camera.
+  Profile xbox = {"Xbox", OUTPUT_XBOX, KNOB_LOOK, AXIS_THROTTLE,
                   {{ACTION_XBOX, 5, 1}, {ACTION_BURNOUT, 0, 0}, {ACTION_XBOX, 6, 0}}, // View, burnout, L3
                   1.64f, 0.9f, 0.6f, 150, 25};
   // Mode 2: F1, Assetto Corsa. Matches the Micro's wheel build with the knob up.
@@ -300,7 +302,7 @@ inline const char *setField(Settings &s, int mode, const char *name, const char 
     const ChoiceField &field = CHOICE_FIELDS[i];
     if (strcmp(field.name, name) != 0)
       continue;
-    for (uint8_t choice = 0; choice < 3 && field.choices[choice]; choice++)
+    for (uint8_t choice = 0; choice < 4 && field.choices[choice]; choice++)
     {
       if (strcmp(field.choices[choice], text) != 0)
         continue;

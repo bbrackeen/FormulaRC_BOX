@@ -17,11 +17,14 @@
 
 #include <Adafruit_TinyUSB.h>
 #include <EEPROM.h>
+#include <hardware/adc.h>
 #include <hardware/watchdog.h>
 
 #include "Console.h"
+#include "LedStrip.h"
 #include "PulseReader.h"
 #include "RcController.h"
+#include "Screen.h"
 #include "Settings.h"
 #include "XboxUsb.h"
 
@@ -29,6 +32,10 @@
 // Every signal wire needs its resistor divider: the Pico's pins are damaged by 5V.
 const uint8_t CHANNEL_PINS[CHANNEL_COUNT] = {0, 1, 2, 3, 4, 5};
 const uint8_t MODE_PIN = 14; // Optional button to GND
+const uint8_t SCREEN_SDA_PIN = 16; // Optional LCD. Its 5V lines need a resistor each, see README.md.
+const uint8_t SCREEN_SCL_PIN = 17;
+const uint8_t STRIP_PIN = 18; // Optional RGB strip
+const uint8_t POT_PIN = 26;   // Optional steering quickness pot. It must run from 3.3V, not 5V.
 
 const uint8_t REPORT_ID_KEYBOARD = 2;
 const uint8_t REPORT_ID_WHEEL = 3;
@@ -67,6 +74,9 @@ PulseReader pulses;
 RcController *controller;
 XboxUsb xbox;
 Adafruit_USBD_HID wheel;
+Screen screen;
+ScreenWriter screenWriter;
+LedStrip strip;
 
 void printText(const char *text) { Serial.print(text); }
 Console console(draft, printText);
@@ -215,6 +225,52 @@ void updateLight(uint32_t now)
   digitalWrite(LED_BUILTIN, on);
 }
 
+void updateScreen(uint32_t now)
+{
+  static uint32_t lastUpdate = 0;
+  screenWriter.watch(controller->outputs(), now);
+  if (now - lastUpdate < 100)
+    return;
+  lastUpdate = now;
+  screen.show(screenWriter.write(settings, *controller, now));
+}
+
+void updateStrip(uint32_t now)
+{
+  static uint32_t lastUpdate = 0;
+  if (now - lastUpdate < 20)
+    return;
+  lastUpdate = now;
+  Color leds[STRIP_LEDS];
+  stripColors(settings, *controller, now, leds, screenWriter.showingPot() ? controller->potPercent() : -1);
+  strip.show(leds);
+}
+
+// ----- Pot -----
+
+void beginPot()
+{
+  adc_init();
+  adc_gpio_init(POT_PIN);
+  gpio_pull_down(POT_PIN); // Reads 0 if no pot is connected
+}
+
+void readPot(uint32_t now)
+{
+  static uint32_t lastRead = 0;
+  static float smooth = -1;
+  if (smooth >= 0 && now - lastRead < 10)
+    return;
+  lastRead = now;
+  adc_select_input(POT_PIN - 26);
+  uint32_t sum = 0;
+  for (int i = 0; i < 16; i++)
+    sum += adc_read();
+  float position = sum * 1000.0f / (16 * 4095);
+  smooth = smooth < 0 ? position : smooth + (position - smooth) * 0.2f;
+  controller->setPot(smooth);
+}
+
 // ----- Console -----
 
 void printStatus()
@@ -225,6 +281,7 @@ void printStatus()
   for (int i = 0; i < CHANNEL_COUNT; i++)
     Serial.printf("  %-9s %4d us\n", NAMES[i], (int)controller->pulse(i));
   const Outputs &out = controller->outputs();
+  Serial.printf("  %-9s %4d %%\n", "pot", controller->potPercent());
   Serial.printf("Sending steering %d, throttle %d, brake %d, buttons %d %d %d\n", out.steering, out.throttle, out.brake,
                 out.buttons[0], out.buttons[1], out.buttons[2]);
 }
@@ -266,6 +323,9 @@ void setup()
   controller = &rc;
   pulses.begin(CHANNEL_PINS, CHANNEL_COUNT); // If this failed, the light would stay on "no signal"
 
+  beginPot();
+  strip.begin(STRIP_PIN);
+
   rp2040.wdt_begin(4000); // Restart if the code ever hangs, so a control can't stay stuck on
 }
 
@@ -280,6 +340,7 @@ void loop()
     while (pulses.read(i, width))
       controller->pulse(i, width, now);
   }
+  readPot(now);
   controller->update(now);
 
   if (xboxMode())
@@ -291,4 +352,11 @@ void loop()
   }
   checkModeButton(now);
   updateLight(now);
+  updateScreen(now);
+  updateStrip(now);
 }
+
+// The second core only runs the screen
+
+void setup1() { screen.begin(SCREEN_SDA_PIN, SCREEN_SCL_PIN); }
+void loop1() { screen.run(); }

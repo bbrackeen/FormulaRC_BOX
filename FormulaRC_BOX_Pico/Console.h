@@ -199,7 +199,7 @@ private:
       {
         const ChoiceField &field = CHOICE_FIELDS[i];
         uint8_t choice = profile.*field.value;
-        print("  %-15s %s\n", field.name, choice < 3 && field.choices[choice] ? field.choices[choice] : "?");
+        print("  %-15s %s\n", field.name, choice < 4 && field.choices[choice] ? field.choices[choice] : "?");
       }
       for (int i = 0; i < NUMBER_FIELD_COUNT; i++)
         print("  %-15s %.2f\n", NUMBER_FIELDS[i].name, (double)(profile.*NUMBER_FIELDS[i].value));

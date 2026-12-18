@@ -34,6 +34,7 @@ struct Outputs
   int16_t steering; // -1000 to 1000
   int16_t throttle; // 0 to 1000
   int16_t brake;    // 0 to 1000
+  int16_t look;     // -1000 to 1000, the camera
   bool buttons[BUTTON_COUNT];
 
   bool operator==(const Outputs &o) const
@@ -43,7 +44,7 @@ struct Outputs
       if (buttons[i] != o.buttons[i])
         return false;
     }
-    return steering == o.steering && throttle == o.throttle && brake == o.brake;
+    return steering == o.steering && throttle == o.throttle && brake == o.brake && look == o.look;
   }
 };
 
@@ -60,6 +61,17 @@ public:
   RcState state() const { return rcState; }
   const Outputs &outputs() const { return out; }
   float pulse(int channel) const { return channels[channel].filter.value(); }
+  int knobPercent() const { return (int)(knob / 10 + 0.5f); }
+  int potPercent() const { return (int)(pot / 10 + 0.5f); }
+  int quicknessPercent() const { return (int)(quickness() * 100 + 0.5f); }
+
+  // Position of the optional steering quickness pot on the board, 0-1000. 0 if there isn't one.
+  void setPot(float position)
+  {
+    position = position < 20 ? 0 : position > 980 ? 1000 : position; // Make both ends easy to reach
+    if (fabs(position - pot) >= 15 || ((position == 0 || position == 1000) && position != pot))
+      pot = position;
+  }
 
   // Give it each new pulse width in microseconds, as it arrives
   void pulse(int channel, uint16_t width, uint32_t now)
@@ -84,6 +96,11 @@ public:
     else if (channel <= CH_BUTTON3 && fabs(level(channel) - watched[channel - CH_BUTTON1]) > 300)
     {
       watched[channel - CH_BUTTON1] = level(channel);
+      failsafe.active(now);
+    }
+    else if (channel == CH_KNOB && fabs(level(channel) - watchedKnob) > 100)
+    {
+      watchedKnob = level(channel);
       failsafe.active(now);
     }
     if (rcState == RC_CALIBRATING && channel <= CH_STEERING)
@@ -139,6 +156,7 @@ public:
     updateKnob(now);
     updateSteering();
     updatePedals();
+    updateLook(now);
     if (now - wokeAt >= WAKE_BUTTON_DELAY)
       updateButtons(now);
     applyBurnout(); // Last, because it overrides the pedals
@@ -154,6 +172,7 @@ private:
   // Where the X6PM's receiver parks steering and throttle when the transmitter is off.
   // The Micro measured 1504 with its slightly fast clock. Check this on the first Pico.
   static const int FAILSAFE_PULSE = 1500;
+  static const int LOOK_SKIP = 200; // Games ignore the first part of the right stick
   static const uint32_t WAKE_BUTTON_DELAY = 500; // The X6PM glitches button 1 as it switches on
   static const uint32_t LOST_MS = 500; // Receivers send about every 20ms
 
@@ -206,7 +225,8 @@ private:
 
   void letGo()
   {
-    out.steering = out.throttle = out.brake = 0;
+    out.steering = out.throttle = out.brake = out.look = 0;
+    lookArmed = false;
     for (int i = 0; i < BUTTON_COUNT; i++)
     {
       out.buttons[i] = false;
@@ -236,14 +256,35 @@ private:
     knobOn = knobLevel.update(position);
   }
 
+  // 0-1, from the board's pot, or the transmitter's knob in a mode that uses it for steering.
+  // If both are in use, the higher one counts.
+  float quickness() const
+  {
+    float value = profile.knob == KNOB_STEERING && knobOn && knob > pot ? knob : pot;
+    return clampFloat(value / 1000.0f, 0, 1);
+  }
+
+  // The knob stays where it's left, so it has a wide center, and the camera doesn't move
+  // after power-up or sleep until the knob has been at its center.
+  void updateLook(uint32_t now)
+  {
+    float value = 0;
+    if (profile.knob == KNOB_LOOK && present(CH_KNOB, now))
+    {
+      value = lookZone.update((knob - 500) * 2);
+      lookArmed = lookArmed || value == 0;
+    }
+    out.look = lookArmed ? (int16_t)skipGameDeadzone(value, LOOK_SKIP) : 0;
+  }
+
   void updateSteering()
   {
     // Flipped to reverse the servo direction
     float value = steeringZone.update(-pulseToAxis(pulse(CH_STEERING), PULSE_MIN, centers[CH_STEERING], PULSE_MAX));
 
-    float quickness = profile.knob == KNOB_STEERING && knobOn ? clampFloat(knob / 1000.0f, 0, 1) : 0;
-    value = applySteeringExponent(value, profile.exponent + (profile.quickExponent - profile.exponent) * quickness);
-    value = boost.update(value, profile.quickBoost * quickness, steeringUpdated);
+    float quick = quickness();
+    value = applySteeringExponent(value, profile.exponent + (profile.quickExponent - profile.exponent) * quick);
+    value = boost.update(value, profile.quickBoost * quick, steeringUpdated);
     steeringUpdated = false;
     out.steering = (int16_t)skipGameDeadzone(value, profile.skip);
   }
@@ -327,6 +368,10 @@ private:
   Hysteresis knobLevel = Hysteresis(15, 40);
   float knob = 0;
   bool knobOn = false;
+  float pot = 0;
+  float watchedKnob = 0; // Knob position the last time it was turned
+  CenterDeadzone lookZone = CenterDeadzone(150, 200);
+  bool lookArmed = false;
 };
 
 // ----- USB report contents -----
@@ -349,6 +394,9 @@ inline void buildXboxReport(const Profile &profile, const Outputs &out, uint8_t 
   int16_t x = (int16_t)(out.steering * 32767L / 1000);
   report[6] = (uint16_t)x & 0xFF;
   report[7] = (uint16_t)x >> 8;
+  int16_t look = (int16_t)(out.look * 32767L / 1000); // Right stick, left and right
+  report[10] = (uint16_t)look & 0xFF;
+  report[11] = (uint16_t)look >> 8;
 }
 
 // Buttons, then throttle, accelerator, brake and steering as 16-bit values.
